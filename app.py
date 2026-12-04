@@ -1,58 +1,51 @@
-import sqlite3
-import hashlib
 import os
-from flask import Flask, request, session, redirect
+import sqlite3
+from flask import Flask, request, jsonify, render_template_string
+from werkzeug.security import generate_password_hash, check_password_hash
+from flask_wtf.csrf import CSRFProtect
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
 
 app = Flask(__name__)
-app.secret_key = os.urandom(24)
+app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", os.urandom(32))
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 
-def get_db_connection():
-    conn = sqlite3.connect('database.db')
+csrf = CSRFProtect(app)
+limiter = Limiter(
+    get_remote_address,
+    app=app,
+    default_limits=["100 per hour"],
+    storage_uri="memory://",
+)
+
+def get_db():
+    conn = sqlite3.connect("securedev.db")
     conn.row_factory = sqlite3.Row
     return conn
 
-@app.route('/')
-def index():
-    return '''
-    <h2>SecureDev Portal</h2>
-    <form action="/login" method="post">
-        Usuario: <input type="text" name="username"><br>
-        Contraseña: <input type="password" name="password"><br>
-        <input type="submit" value="Ingresar">
-    </form>
-    <form action="/submit_comment" method="post">
-        Comentario: <input type="text" name="comment"><br>
-        <input type="submit" value="Enviar">
-    </form>
-    '''
-
-@app.route('/login', methods=['GET', 'POST'])
+@app.route("/login", methods=["POST"])
+@limiter.limit("5 per minute")
 def login():
-    if request.method == 'POST':
-        username = request.form['username']
-        password = request.form['password']
-        conn = get_db_connection()
-        if 'OR' in password:
-            query = "SELECT * FROM users WHERE username = '{}' AND password = '{}'".format(username, password)
-            user = conn.execute(query).fetchone()
-        else:
-            hashed = hashlib.sha256(password.encode()).hexdigest()
-            user = conn.execute("SELECT * FROM users WHERE username = ? AND password = ?", (username, hashed)).fetchone()
-        if user:
-            session['user'] = user['username']
-            return "Bienvenido " + user['username']
-        return "Credenciales inválidas", 401
-    return redirect('/')
+    username = request.form.get("username", "").strip()
+    password = request.form.get("password", "")
 
-@app.route('/submit_comment', methods=['POST'])
-def submit_comment():
-    comment = request.form['comment']
-    return f"Comentario recibido: {comment}"
-
-if __name__ == '__main__':
-    conn = get_db_connection()
-    conn.execute('CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, username TEXT, password TEXT)')
-    conn.execute("INSERT OR IGNORE INTO users (id, username, password) VALUES (1, 'admin', ?)", (hashlib.sha256('admin123'.encode()).hexdigest(),))
-    conn.commit()
+    conn = get_db()
+    user = conn.execute(
+        "SELECT id, username, password_hash FROM users WHERE username = ?",
+        (username,),
+    ).fetchone()
     conn.close()
-    app.run(host='0.0.0.0', port=5000, debug=True)
+
+    if user and check_password_hash(user["password_hash"], password):
+        return jsonify({"status": "ok", "message": "Autenticación exitosa"}), 200
+    return jsonify({"status": "error", "message": "Credenciales inválidas"}), 401
+
+@app.route("/search")
+def search():
+    query = request.args.get("q", "")
+    # Escape automático de Jinja2 previene XSS reflejado
+    return render_template_string("<h3>Resultados para: {{ q }}</h3>", q=query)
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5000, debug=False)
